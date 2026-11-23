@@ -1,6 +1,6 @@
 agent_settings: true
 sandbox:
-  excludeCommands:
+  excludedCommands:
     - gh pr view:*
     - gh pr list:*
     - gh pr diff:*

@@ -1,3 +1,7 @@
+permissions:
+  ask:
+    - Bash(go get *)
+    - Bash(go install *)
 agent_settings: true
 sandbox:
   filesystem:

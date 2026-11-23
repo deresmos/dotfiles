@@ -36,6 +36,14 @@ YAML は Claude Code の settings.json と同じ構造で書く:
         - matcher: Edit
           hooks: [{type: command, command: "make fmt"}]
 
+IMPORT (common.yaml だけで有効):
+  permissions:
+    allow:
+      - Bash(ls *)
+      - IMPORT(gh)     # 同じディレクトリの gh.yaml の permissions.allow の要素をここへ展開
+    ask: IMPORT(gh)    # mapping の値が IMPORT の場合は gh.yaml の同セクションの値で置換
+  (セクション = キーのパス。gh.yaml に該当セクションが無ければ何も入らない)
+
 マージ規則: dict は再帰、list は和集合 (hooks は matcher+command 単位)、scalar は未設定時のみ設定
 (既存値と異なる場合は上書きせず警告)。permissions は allow/ask/deny 間の競合もスキップする。
 
@@ -53,6 +61,9 @@ Codex への変換:
 
 逆方向 (適用先にあって YAML に無い設定の抽出, Claude のみ):
   agent_settings.py -x -s user           # ~/.claude/settings.json のうち settings/ に無いものを YAML で表示
+
+書式チェック:
+  agent_settings.py all -l               # 全 YAML を lint (書き込みなし。問題があれば exit 1)
 
 usage:
   agent_settings.py                      # common.yaml (+ local/common.yaml) だけを cwd へ
@@ -136,11 +147,67 @@ def find_preset(name: str, base: Path) -> Path:
     sys.exit(f"error: {name} が {base} (または {base / LOCAL_DIRNAME}) に見つかりません (.yaml/.yml)")
 
 
+IMPORT_RE = re.compile(r"^IMPORT\(\s*([^()\s]+)\s*\)$")
+
+
+def import_name(v) -> str | None:
+    m = IMPORT_RE.match(v.strip()) if isinstance(v, str) else None
+    return m.group(1) if m else None
+
+
+def lookup_section(tree, keys: list[str]):
+    for k in keys:
+        if not isinstance(tree, dict) or k not in tree:
+            return None
+        tree = tree[k]
+    return tree
+
+
+def expand_imports(node, keys: list[str], src: Path, cache: dict):
+    """common.yaml 限定: `IMPORT(name)` を、同じディレクトリの name.yaml の同じセクション (キーのパスが同じ箇所) の内容で置き換える。
+    - list の要素が IMPORT(name) -> name.yaml の同セクション (list) の要素をその位置へ展開
+    - mapping の値が IMPORT(name) -> name.yaml の同セクションの値で置換"""
+    def section(name: str):
+        if name not in cache:
+            p = find_preset(name, src.parent)
+            raw = yaml.safe_load(p.read_text()) or {}
+            if not isinstance(raw, dict):
+                sys.exit(f"error: {p}: 最上位は mapping にしてください")
+            raw.pop(MARKER, None)
+            cache[name] = raw
+        sec = copy.deepcopy(lookup_section(cache[name], keys))
+        print(f"  import: {name} <- {'.'.join(keys) or '(top)'}" + ("" if sec is not None else " (該当セクションなし)"))
+        return sec
+
+    if isinstance(node, dict):
+        out = {}
+        for k, v in node.items():
+            name = import_name(v)
+            out[k] = section(name) if name else expand_imports(v, [*keys, str(k)], src, cache)
+        return out
+    if isinstance(node, list):
+        out = []
+        for item in node:
+            name = import_name(item)
+            if not name:
+                out.append(expand_imports(item, keys, src, cache))
+                continue
+            sec = section(name)
+            if isinstance(sec, list):
+                out.extend(sec)
+            elif sec is not None:
+                sys.exit(f"error: {src}: IMPORT({name}) の {'.'.join(keys)} が list ではありません")
+        return out
+    return node
+
+
 def load_preset(path: Path) -> dict:
     raw = yaml.safe_load(path.read_text()) or {}
     if not isinstance(raw, dict):
         sys.exit(f"error: {path}: 最上位は mapping にしてください")
     raw.pop(MARKER, None)  # 識別用のキーは設定として出力しない
+    if path.stem == "common":  # IMPORT(name) は common.yaml だけで使える
+        raw = expand_imports(raw, [], path, {})
     return raw
 
 
@@ -484,28 +551,63 @@ def show_diff(p: Plan) -> None:
             pass
     color = sys.stdout.isatty()
     paint = {"-": "\033[31m", "+": "\033[32m", "@": "\033[36m"}
-    for line in difflib.unified_diff(old.splitlines(), (p.new_text or "").splitlines(),
-                                     "現在", "適用後", lineterm="", n=2):
+    new = p.new_text or ""
+    is_json = p.path.suffix == ".json"
+    old_paths, new_paths = (_line_paths(old), _line_paths(new)) if is_json else ([], [])
+    out: list[str] = []
+    o_no = n_no = 0
+    for line in difflib.unified_diff(old.splitlines(), new.splitlines(), "現在", "適用後", lineterm="", n=3):
+        if line.startswith("@@"):
+            m = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)", line)
+            o_no, n_no = int(m[1]), int(m[2])
+            out.append(line)  # 見出しは最初の変更行が分かってから where を付ける
+            hdr = len(out) - 1
+            where = None
+            continue
+        if line[:3] in ("---", "+++") and o_no == 0:
+            out.append(line)
+            continue
+        tag = line[:1]
+        if tag in "+-" and where is None:
+            ps = new_paths if tag == "+" else old_paths
+            i = (n_no if tag == "+" else o_no) - 1
+            where = ps[i] if 0 <= i < len(ps) else ""
+            if where:
+                out[hdr] += f"  [{where}]"
+        if tag == "+":
+            n_no += 1
+        elif tag == "-":
+            o_no += 1
+        else:
+            o_no += 1
+            n_no += 1
+        out.append(line)
+    for line in out:
         c = paint.get(line[:1], "") if color else ""
         print(f"  {c}{line}{chr(27) + '[0m' if c else ''}")
 
 
-def show(plans: list[Plan], replace: bool = False) -> None:
+def _line_paths(text: str) -> list[str]:
+    """整形済み JSON の各行が属するキーパス (例: permissions.deny) を返す。"""
+    stack: list[str] = []
+    res: list[str] = []
+    for ln in text.splitlines():
+        t = ln.strip()
+        if t[:1] in "}]" and stack:
+            stack.pop()
+        res.append(".".join(x for x in stack if x))
+        if t.endswith(("{", "[")):
+            m = re.match(r'^"((?:[^"\\]|\\.)*)"\s*:', t)
+            stack.append(m[1] if m else "")
+    return res
+
+
+def show(plans: list[Plan]) -> None:
+    """変更ありのファイルは unified diff (行単位の追加/削除) で表示する。"""
     for p in plans:
         print(f"[{p.target}] {p.path}  ({'変更あり' if p.new_text is not None else '変更なし'})")
-        if replace and p.new_text is not None:
+        if p.new_text is not None:
             show_diff(p)
-            for n in p.notes:
-                print(f"  ! {n}")
-            continue
-        for a in p.added:
-            print(f"  + {a}")
-        for r in p.removed:
-            print(f"  - {r}")
-        for s in p.skipped:
-            print(f"  = SKIP (既存) {s}")
-        for n in p.notes:
-            print(f"  ! {n}")
 
 
 def merge_presets(files: list[Path]) -> dict:
@@ -571,6 +673,123 @@ def run_extract(scopes: list[str], ws: Path, want: dict) -> None:
             print("# (YAML に無い設定はありません)\n")
 
 
+# ---------- lint ----------
+TOP_KEYS = {
+    "env", "permissions", "hooks", "sandbox", "model", "language", "statusLine", "enabledPlugins",
+    "extraKnownMarketplaces", "enableAllProjectMcpServers", "enabledMcpjsonServers", "disabledMcpjsonServers",
+    "apiKeyHelper", "cleanupPeriodDays", "includeCoAuthoredBy", "includeGitInstructions", "attribution",
+    "forceLoginMethod", "outputStyle", "spinnerTipsEnabled", "alwaysThinkingEnabled", "effortLevel",
+    "autoUpdatesChannel", "awsAuthRefresh", "awsCredentialExport", "mcpServers", "theme", "skipWebFetchPreflight",
+    "agent_settings", "claude", "codex",
+}
+PERMISSIONS_KEYS = {*DECISIONS, "additionalDirectories", "defaultMode", "disableBypassPermissionsMode"}
+SANDBOX_KEYS = {"enabled", "autoAllowBashIfSandboxed", "allowUnsandboxedCommands", "excludedCommands",
+                "filesystem", "network", "ignoreViolations", "enableWeakerNestedSandbox"}
+SANDBOX_FS_KEYS = {"allowWrite", "denyWrite", "denyRead", "allowRead"}
+SANDBOX_NET_KEYS = {"allowedDomains", "allowUnixSockets", "allowAllUnixSockets", "allowLocalBinding",
+                    "httpProxyPort", "socksProxyPort"}
+HOOK_EVENTS = {"PreToolUse", "PostToolUse", "PostToolUseFailure", "Notification", "UserPromptSubmit", "Stop",
+               "SubagentStop", "SubagentStart", "SessionStart", "SessionEnd", "PreCompact", "PermissionRequest",
+               "PermissionDenied"}
+RULE_SYNTAX_RE = re.compile(r"^[A-Za-z_][\w.\-]*(\(.*\))?$", re.DOTALL)
+
+
+def lint_keys(d, known: set[str], where: str, out: list[str]) -> None:
+    if not isinstance(d, dict):
+        out.append(f"{where}: mapping にしてください (実際: {type(d).__name__})")
+        return
+    for k in d:
+        if k not in known:
+            near = difflib.get_close_matches(str(k), known, n=1, cutoff=0.8)
+            out.append(f"{where}.{k}: 不明なキー" + (f" (もしかして `{near[0]}`?)" if near else ""))
+
+
+def lint_str_list(v, where: str, out: list[str]) -> None:
+    if not isinstance(v, list):
+        out.append(f"{where}: list にしてください (実際: {type(v).__name__})")
+    elif bad := [x for x in v if not isinstance(x, str)]:
+        out.append(f"{where}: 文字列以外の要素があります: {bad!r}")
+
+
+def lint_hooks(hooks, where: str, out: list[str]) -> None:
+    if not isinstance(hooks, dict):
+        out.append(f"{where}: mapping (イベント名 → list) にしてください")
+        return
+    for event, groups in hooks.items():
+        w = f"{where}.{event}"
+        if event not in HOOK_EVENTS:
+            near = difflib.get_close_matches(str(event), HOOK_EVENTS, n=1, cutoff=0.7)
+            out.append(f"{w}: 不明なイベント名" + (f" (もしかして `{near[0]}`?)" if near else ""))
+        if not isinstance(groups, list):
+            out.append(f"{w}: list にしてください")
+            continue
+        for i, g in enumerate(groups):
+            if not isinstance(g, dict) or not isinstance(g.get("hooks"), list):
+                out.append(f"{w}[{i}]: `hooks:` の list を持つ mapping にしてください")
+                continue
+            lint_keys(g, {"matcher", "hooks"}, f"{w}[{i}]", out)
+            for j, h in enumerate(g["hooks"]):
+                if not isinstance(h, dict) or "type" not in h:
+                    out.append(f"{w}[{i}].hooks[{j}]: `type` が必要です")
+                elif h["type"] == "command" and not isinstance(h.get("command"), str):
+                    out.append(f"{w}[{i}].hooks[{j}]: type=command には `command` (文字列) が必要です")
+
+
+def lint_settings(d: dict, where: str, out: list[str], nested: bool = False) -> None:
+    """Claude の settings.json 相当の部分 (トップレベル / claude:) を検査する。"""
+    if nested:
+        lint_keys(d, TOP_KEYS - {"claude", "codex", "agent_settings"}, where, out)
+    else:
+        near_only = [k for k in d if k not in TOP_KEYS]  # トップレベルは未知設定もありうるので typo 候補がある時だけ指摘
+        for k in near_only:
+            if near := difflib.get_close_matches(str(k), TOP_KEYS, n=1, cutoff=0.8):
+                out.append(f"{where}.{k}: 不明なキー (もしかして `{near[0]}`?)")
+    pre = f"{where}." if where else ""
+    if isinstance(perm := d.get("permissions"), dict):
+        lint_keys(perm, PERMISSIONS_KEYS, f"{pre}permissions", out)
+        for dec in DECISIONS:
+            if dec in perm:
+                lint_str_list(perm[dec], f"{pre}permissions.{dec}", out)
+                for r in perm[dec] if isinstance(perm[dec], list) else []:
+                    if isinstance(r, str) and not RULE_SYNTAX_RE.match(r.strip()):
+                        out.append(f"{pre}permissions.{dec}: ルールの書式が不正です: {r!r}")
+    elif "permissions" in d:
+        out.append(f"{pre}permissions: mapping にしてください")
+    if isinstance(sb := d.get("sandbox"), dict):
+        lint_keys(sb, SANDBOX_KEYS, f"{pre}sandbox", out)
+        if "excludedCommands" in sb:
+            lint_str_list(sb["excludedCommands"], f"{pre}sandbox.excludedCommands", out)
+        for sub, keys in (("filesystem", SANDBOX_FS_KEYS), ("network", SANDBOX_NET_KEYS)):
+            if sub in sb:
+                lint_keys(sb[sub], keys, f"{pre}sandbox.{sub}", out)
+                for k in (sb[sub] if isinstance(sb[sub], dict) else {}):
+                    if k.startswith(("allow", "deny")) and k in keys and k not in (
+                            "allowLocalBinding", "allowAllUnixSockets"):
+                        lint_str_list(sb[sub][k], f"{pre}sandbox.{sub}.{k}", out)
+    elif "sandbox" in d:
+        out.append(f"{pre}sandbox: mapping にしてください")
+    if "hooks" in d:
+        lint_hooks(d["hooks"], f"{pre}hooks", out)
+    if "env" in d and not isinstance(d["env"], dict):
+        out.append(f"{pre}env: mapping にしてください")
+
+
+def lint_preset(path: Path) -> list[str]:
+    data = load_preset(path)  # common.yaml は IMPORT 展開後を検査する
+    out: list[str] = []
+    lint_settings(data, "", out)
+    if isinstance(c := data.get("claude"), dict):
+        lint_settings(c, "claude", out, nested=True)
+    elif "claude" in data:
+        out.append("claude: mapping にしてください")
+    if isinstance(cx := data.get("codex"), dict):
+        if "hooks" in cx:
+            lint_hooks(cx["hooks"], "codex.hooks", out)
+    elif "codex" in data:
+        out.append("codex: mapping にしてください")
+    return out
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("presets", nargs="*",
@@ -588,6 +807,8 @@ def main() -> None:
                     help="逆方向: 適用先 (Claude の settings.json) にあって YAML に無い設定を YAML 形式で表示する (書き込みなし)")
     ap.add_argument("-r", "--replace", action="store_true",
                     help="洗い替え: 追記ではなく、対象ファイルを YAML 由来の内容で置き換える (YAML に無い既存設定は消える)")
+    ap.add_argument("-l", "--lint", action="store_true",
+                    help="YAML の書式チェックのみ (未知キーの typo / 型 / hooks 構造 / 権限ルール書式)。問題があれば終了コード 1")
     ap.add_argument("-n", "--dry-run", action="store_true", help="表示のみで書き込まない")
     ap.add_argument("-y", "--yes", action="store_true", help="確認なしで書き込む")
     a = ap.parse_args()
@@ -609,6 +830,15 @@ def main() -> None:
         if not files:
             sys.exit(f"error: {base} に common.yaml / {LOCAL_DIRNAME}/common.yaml がありません "
                      "(全 YAML は `all`、個別は名前で指定)")
+    if a.lint:
+        bad = 0
+        for f in files:
+            problems = lint_preset(f)
+            bad += len(problems)
+            print(f"{'NG' if problems else 'OK'}  {f}")
+            for p in problems:
+                print(f"  ! {p}")
+        sys.exit(1 if bad else 0)
     want = merge_presets(files)
     if not want:
         sys.exit("error: 追加する設定がありません")
@@ -633,7 +863,7 @@ def main() -> None:
                 plans += plans_codex(scope, ws, want, a.replace)
 
     print()
-    show(plans, a.replace)
+    show(plans)
     todo = [p for p in plans if p.new_text is not None]
     if not todo:
         print("\n追加する設定はありません")
