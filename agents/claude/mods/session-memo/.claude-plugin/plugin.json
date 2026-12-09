@@ -1,0 +1,1 @@
+{ "name": "session-memo", "version": "0.1.0", "description": "セッション単位でメモを取れる /memo コマンドとペイン", "types": "./types/index.d.ts" }

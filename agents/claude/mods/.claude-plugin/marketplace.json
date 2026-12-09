@@ -1,0 +1,7 @@
+{
+  "name": "dotfiles-mods",
+  "owner": { "name": "deresmos" },
+  "plugins": [
+    { "name": "session-memo", "source": "./session-memo", "description": "セッション単位でメモを取れる /memo コマンドとペイン" }
+  ]
+}

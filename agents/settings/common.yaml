@@ -1,0 +1,13 @@
+# 常に適用する共通設定 (プリセットを名前指定しても自動で含まれる。除外は --no-common)
+# 書式は Claude Code の settings.json と同じ。Bash は "Bash(<cmd> *)" で書く
+# (Codex へは Bash(...) だけ prefix_rule に変換され、それ以外は Claude のみ適用)
+# 反映: uv run agents/agent_settings.py -s user
+agent_settings: true
+claude:
+  enabledPlugins:
+    session-memo@dotfiles-mods: true
+  extraKnownMarketplaces:
+    dotfiles-mods:
+      source:
+        source: directory
+        path: ~/.claude/mods

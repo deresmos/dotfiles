@@ -177,6 +177,7 @@ claude: agents | $(HOME)/.claude/hooks
 	@$(LINK_CMD) SRC='agents/claude/statusline.sh' DEST='$(HOME)/.claude/statusline.sh'
 	@chmod a+x $(CURDIR)/agents/claude/hooks/sandbox-chain-detector.py
 	@$(LINK_CMD) SRC='agents/claude/hooks/sandbox-chain-detector.py' DEST='$(HOME)/.claude/hooks/sandbox-chain-detector.py'
+	@ln -sfn $(CURDIR)/agents/claude/mods $(HOME)/.claude/mods && echo 'Created symbolic link: $(CURDIR)/agents/claude/mods ==> $(HOME)/.claude/mods'
 
 $(HOME)/.claude $(HOME)/.claude/hooks:
 	@$(CREATE_TARGET_DIR)
